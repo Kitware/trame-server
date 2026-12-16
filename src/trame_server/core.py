@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
+import importlib.util
 import inspect
 import logging
 import os
@@ -24,6 +26,33 @@ BackendType = Literal["aiohttp", "generic", "tornado", "jupyter"]
 ExecModeType = Literal["main", "desktop", "task", "coroutine"]
 
 DEFAULT_CLIENT_TYPE: ClientType = "vue3"
+
+#: Why a server without the trame-mcp package has no ``server.mcp``
+MCP_NOT_INSTALLED = (
+    'agent access (MCP) needs the trame-mcp package: pip install "trame[mcp]"'
+)
+
+
+def _mcp_installed():
+    """Whether the trame-mcp package is installed, without importing it."""
+    return importlib.util.find_spec("trame_mcp") is not None
+
+
+def _mcp_hooks():
+    """What trame-mcp gives a server (``trame_mcp.hooks``), or None when it isn't
+    installed. Agent access lives in that package, which trame-server only
+    imports through these hooks."""
+    if not _mcp_installed():
+        return None
+    from trame_mcp import hooks  # noqa: PLC0415
+
+    return hooks
+
+
+def _asks_for_mcp(options):
+    """Whether the parsed ``options`` turn agent access on: ``--mcp``, or
+    ``server.cli.set_defaults(mcp=True)`` without ``--no-mcp``."""
+    return bool(getattr(options, "mcp", None))
 
 
 def set_default_client_type(value: ClientType) -> None:
@@ -72,6 +101,7 @@ class Server:
         self._running_stage = 0  # 0: off / 1: pending / 2: running
         self._running_port = 0
         self._running_future = None
+        self._server_options = None  # set by start()
         self._www = None
         self.serve = {}  # HTTP static endpoints
         self._loaded_modules = set()
@@ -79,6 +109,9 @@ class Server:
         self._cli_parser = None
         self._root_protocol = None
         self._protocols_to_configure = []
+
+        # Agents (MCP): created by trame-mcp on first access to self.mcp
+        self._mcp = None
 
         # ENV variable mapping settings
         self.hot_reload = "--hot-reload" in sys.argv or bool(
@@ -107,6 +140,7 @@ class Server:
                 commit_fn=self._push_state,
                 hot_reload=self.hot_reload,
                 exception_handler=self._handle_exception,
+                get_mcp=self._get_mcp,
             )
             for key in [
                 "scripts",
@@ -127,6 +161,7 @@ class Server:
                 internal=parent_server._state,
                 commit_fn=self._push_state,
                 hot_reload=self.hot_reload,
+                get_mcp=self._get_mcp,
             )
 
         # Controller
@@ -452,6 +487,20 @@ class Server:
             action="store_true",
         )
 
+        # Agents (MCP): the launch flags come with trame-mcp. Without it, --mcp
+        # and --no-mcp alone, as trame-mcp has them, so that asking for agent
+        # access fails at start
+        mcp_hooks = _mcp_hooks()
+        if mcp_hooks is not None:
+            mcp_hooks.add_arguments(self._cli_parser)
+        else:
+            self._cli_parser.add_argument(
+                "--mcp",
+                action=argparse.BooleanOptionalAction,
+                help="Let agents use the application through MCP (--mcp), or not "
+                "(--no-mcp). Needs the trame-mcp package.",
+            )
+
         CoreServer.add_arguments(self._cli_parser)
 
         return self._cli_parser
@@ -473,6 +522,59 @@ class Server:
         :rtype: trame_server.state.State
         """
         return self._context
+
+    @property
+    def mcp_available(self) -> bool:
+        """
+        Whether this server can serve agents (MCP): the trame-mcp package is
+        installed, so ``server.mcp`` exists. Checking doesn't create
+        ``server.mcp``, and says nothing of whether agent access is on
+        (``server.mcp.enabled``).
+
+        :return: True when ``server.mcp`` can be used
+        """
+        return _mcp_installed()
+
+    @property
+    def mcp(self):
+        """
+        The MCP server agents connect to, created on first access. A child
+        server's is built on its parent's and shares everything with it, as its
+        state and controller do, and the names it exposes objects under go
+        through its translator.
+
+        It comes with the trame-mcp package (:attr:`mcp_available`). Without
+        it, the server has no ``mcp`` attribute: reading it raises
+        ``AttributeError``, and ``hasattr(server, "mcp")`` is False.
+
+        :return: The server MCP
+        :rtype: trame_mcp.MCP
+        """
+        if self._mcp is None:
+            mcp_hooks = _mcp_hooks()
+            if mcp_hooks is None:
+                # With obj given, Python doesn't suggest "Did you mean: '_mcp'?"
+                raise AttributeError(MCP_NOT_INSTALLED, obj=self)
+            internal = self._parent_server.mcp if self._parent_server else None
+            self._mcp = mcp_hooks.create(self, internal)
+        return self._mcp
+
+    def _get_mcp(self):
+        return self.mcp
+
+    def _bind_mcp(self, wslink_server):
+        """Called once the web server is bound: trame-mcp starts self.mcp and
+        mounts its endpoint (``trame_mcp.hooks.bind``)."""
+        mcp_hooks = _mcp_hooks()
+        if mcp_hooks is not None:
+            mcp_hooks.bind(self, wslink_server)
+
+    def _mcp_ready(self):
+        """Called when the server is ready: trame-mcp announces agent access
+        (``trame_mcp.hooks.ready``)."""
+        mcp_hooks = _mcp_hooks()
+        if mcp_hooks is not None:
+            mcp_hooks.ready(self)
 
     @property
     def controller(self) -> Controller:
@@ -688,6 +790,8 @@ class Server:
 
         CoreServer.bind_server(self)
         options = self.cli.parse_known_args()[0]
+        if _asks_for_mcp(options) and _mcp_hooks() is None:
+            self.cli.error(f"--mcp: {MCP_NOT_INSTALLED}")
 
         if backend is None:
             backend = os.environ.get("TRAME_BACKEND", "aiohttp")

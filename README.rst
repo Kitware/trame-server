@@ -139,6 +139,27 @@ and are prefixed with ``on_*``.
 * **on_server_reload**    : If callback registered it can be use to hot_reload methods like the UI.
 
 
+**Agents (MCP)**
+
+Agent access through MCP (Model Context Protocol) comes with the optional
+`trame-mcp <https://github.com/Kitware/trame-mcp>`_ package, which provides
+``server.mcp``:
+
+.. code-block:: bash
+
+    pip install "trame-server[mcp]"
+
+Installing it turns nothing on: agents get access only once the application
+or the ``--mcp`` launch flag turns it on. Without it, the server has no
+``server.mcp``, and ``--mcp`` stops it at start. An application that works
+either way checks ``server.mcp_available``:
+
+.. code-block:: python
+
+    if server.mcp_available:
+        server.state.mcp_expose("resolution", type=int)
+
+
 License
 -----------------------------------------------------------
 
